@@ -1,0 +1,4 @@
+/trainer
+*.o
+/data/
+/libtorch/

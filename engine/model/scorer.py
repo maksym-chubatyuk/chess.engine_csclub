@@ -61,10 +61,11 @@ class ValueNet(nn.Module):  # logits from the side to move, tensor names must ma
 class Scorer:
     def __init__(self, weights: str | None = None, device: str = "cuda"):
         self.device = torch.device(device)
+        torch.backends.cuda.matmul.allow_fp16_accumulation = True
         self.model = ValueNet()
         if weights is not None:  # None = random weights
             self.model.load_state_dict(load_file(weights), strict=True)
-        self.model.to(self.device, torch.bfloat16).eval()
+        self.model.to(self.device, torch.float16).eval()
         self.centers = (torch.arange(BINS, device=self.device) + 0.5) / BINS
 
     @torch.inference_mode()
@@ -72,7 +73,7 @@ class Scorer:
         if not boards:
             return np.empty(0, dtype=np.float32)
         planes = torch.from_numpy(np.stack([encode_board(b) for b in boards]))
-        tokens = planes.flatten(2).transpose(1, 2).to(self.device, torch.bfloat16)  # (B, 64 squares, 18)
+        tokens = planes.flatten(2).transpose(1, 2).to(self.device, torch.float16)  # (B, 64 squares, 18)
         side_to_move = self.model(tokens).float().softmax(-1) @ self.centers
         black = torch.tensor([b.turn == chess.BLACK for b in boards], device=self.device)
         return torch.where(black, 1 - side_to_move, side_to_move).cpu().numpy()  # 1 = good for White
