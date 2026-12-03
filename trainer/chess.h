@@ -121,6 +121,7 @@ inline std::vector<Move> legal(const Board& b) {
 
 inline Move san(const Board& b, std::string s) {
     while (!s.empty() && std::string("+#?!").find(s.back()) != std::string::npos) s.pop_back();
+    if (s.size() < 2) return {-1, -1};
     int p = PAWN, to;
     if (s == "O-O" || s == "O-O-O") p = KING, to = king(b, b.white) + (s == "O-O" ? 2 : -2);
     else {

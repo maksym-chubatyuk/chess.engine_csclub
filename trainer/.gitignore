@@ -1,4 +1,4 @@
 /trainer
-*.o
 /data/
 /libtorch/
+/checkpoint.bin*

@@ -2,42 +2,33 @@
 #include <torch/torch.h>
 #include <fstream>
 
-extern "C" int lmt_f16_gemm_scaled(const void* x, const void* w, void* y, const void* scale, long long M, int N, int K);
-
 const int SQUARES = 64, PLANES = 18, D_MODEL = 320, LAYERS = 10, HEADS = 10, FFN_HIDDEN = 768;
 const int HEAD_TOKEN_DIM = 32, HEAD_HIDDEN = 256, BINS = 128;
 const double NORM_EPS = 1e-6;
 
-torch::Tensor pow2(const torch::Tensor& t, int limit) {
-    return torch::exp2((torch::floor(torch::log2(t.abs().amax().to(torch::kFloat))) - (limit - 1)).clamp_min(-64));
-}
-
-torch::Tensor mm(torch::Tensor a, torch::Tensor b, int la, int lb) {
-    auto sa = pow2(a, la), sb = lb ? pow2(b, lb) : torch::ones({}, sa.options());
-    int64_t m = a.size(0);
-    a = torch::constant_pad_nd((a / sa).to(torch::kHalf), {0, 0, 0, (128 - m % 128) % 128}).contiguous();
-    b = (b / sb).to(torch::kHalf).contiguous();
-    auto s = (sa * sb).reshape(1);
-    auto y = torch::empty({a.size(0), b.size(0)}, a.options());
-    TORCH_CHECK(!lmt_f16_gemm_scaled(a.data_ptr(), b.data_ptr(), y.data_ptr(), s.data_ptr(), a.size(0), b.size(0), a.size(1)));
-    return y.slice(0, 0, m);
+torch::Tensor mm16(const torch::Tensor& a, const torch::Tensor& b) {
+    auto& c = at::globalContext();
+    c.setAllowFP16AccumulationCuBLAS(true);
+    auto y = a.mm(b);
+    c.setAllowFP16AccumulationCuBLAS(false);
+    return y;
 }
 
 struct F16Linear : torch::autograd::Function<F16Linear> {
     static torch::Tensor forward(torch::autograd::AutogradContext* ctx, torch::Tensor x, torch::Tensor w) {
         ctx->save_for_backward({x, w});
-        return mm(x, w, 8, 0);
+        return mm16(x, w.t());
     }
     static torch::autograd::variable_list backward(torch::autograd::AutogradContext* ctx, torch::autograd::variable_list g) {
         auto x = ctx->get_saved_variables()[0], w = ctx->get_saved_variables()[1];
-        return {mm(g[0], w.t(), 8, 0), mm(g[0].t(), x.t(), 4, 4)};
+        return {mm16(g[0], w), g[0].t().mm(x)};
     }
 };
 
-torch::Tensor linear(torch::nn::Linear& l, const torch::Tensor& x) {
+torch::Tensor project(const torch::Tensor& w, const torch::Tensor& x) {
     auto shape = x.sizes().vec();
-    shape.back() = l->weight.size(0);
-    return F16Linear::apply(x.reshape({-1, x.size(-1)}), l->weight).view(shape);
+    shape.back() = w.size(0);
+    return F16Linear::apply(x.reshape({-1, x.size(-1)}), w).view(shape);
 }
 
 struct RMSNormImpl : torch::nn::Module {
@@ -61,11 +52,13 @@ struct BlockImpl : torch::nn::Module {
 
     torch::Tensor forward(torch::Tensor x) {
         auto b = x.size(0);
-        auto q = linear(qkv, norm1(x)).view({b, SQUARES, 3, HEADS, D_MODEL / HEADS}).permute({2, 0, 3, 1, 4});
+        auto q = project(qkv->weight, norm1(x)).chunk(3, -1);
+        for (auto& t : q) t = t.view({b, SQUARES, HEADS, D_MODEL / HEADS}).transpose(1, 2);
         auto a = torch::scaled_dot_product_attention(q[0], q[1], q[2], attn_bias);
-        x = x + linear(proj, a.transpose(1, 2).reshape({b, SQUARES, D_MODEL}));
-        auto gu = linear(gate_up, norm2(x)).chunk(2, -1);
-        return x + linear(down, torch::silu(gu[0]) * gu[1]);
+        x = x + project(proj->weight, a.transpose(1, 2).reshape({b, SQUARES, D_MODEL}));
+        auto h = norm2(x);
+        auto w = gate_up->weight.chunk(2);
+        return x + project(down->weight, torch::silu(project(w[0], h)) * project(w[1], h));
     }
 };
 TORCH_MODULE(Block);
@@ -188,17 +181,4 @@ void save(ValueNet& net, const std::string& path) {
     for (auto& t : data) out.write((char*)t.data_ptr(), t.nbytes());
     out.close();
     std::rename((path + ".tmp").c_str(), path.c_str());
-}
-
-void load(ValueNet& net, const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    std::string file((std::istreambuf_iterator<char>(in)), {});
-    uint64_t size = *(uint64_t*)file.data();
-    std::string header = file.substr(8, size);
-    torch::NoGradGuard no_grad;
-    for (auto& kv : net->named_parameters()) {
-        auto at = header.find("data_offsets\":[", header.find("\"" + kv.key() + "\"")) + 15;
-        auto data = file.data() + 8 + size + std::stoull(header.substr(at));
-        kv.value().copy_(torch::from_blob((void*)data, kv.value().sizes(), torch::kHalf));
-    }
 }

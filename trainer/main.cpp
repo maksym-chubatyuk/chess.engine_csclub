@@ -3,7 +3,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
-#include <future>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -14,8 +14,7 @@
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
-const std::string WEIGHTS = "weights.safetensors";
-const int64_t DATA_BYTES = 350'000'000'000;
+const std::string WEIGHTS = "weights.safetensors", CHECKPOINT = "checkpoint.bin";
 const int SHARDS = 256, SKIP_PLIES = 10, BATCH = 1024, CHUNK = 4096;
 const double LR1 = 5e-4, LR2 = 1e-4;
 const int WARMUP1 = 2000, WARMUP2 = 100;
@@ -65,10 +64,77 @@ float train_step(ValueNet& net, AdamW& opt, const torch::Tensor& x, double lr) {
     auto loss = hl_gauss(net->forward(tokens(x)), targets(x));
     (loss * opt.scale).backward();
     opt.step(lr);
-    float l = loss.item<float>();
-    TORCH_CHECK(std::isfinite(l), "loss is not finite");
-    return l;
+    return loss.item<float>();
 }
+
+struct Progress {
+    int stage = 1, best_round = 0, t = 0;
+    int64_t step = 0;
+    double scale = 0;
+    float loss = 0;
+};
+
+struct Run {
+    ValueNet net, best;
+    AdamW opt{net};
+    Progress at, snap_at;
+    std::vector<torch::Tensor> snap;
+    Clock::time_point snapped, saved = Clock::now();
+    int64_t failed = -1;
+
+    std::vector<torch::Tensor> state() {
+        std::vector<torch::Tensor> b;
+        for (auto& q : best->parameters()) b.push_back(q.detach().flatten());
+        return {opt.p, opt.m, opt.r, opt.c, torch::cat(b)};
+    }
+
+    Run() {
+        for (auto& x : state()) snap.push_back(x.cpu());
+        snapshot();
+    }
+
+    void snapshot() {
+        at.t = opt.t, at.scale = opt.scale, snap_at = at;
+        auto s = state();
+        for (size_t i = 0; i < s.size(); i++) snap[i].copy_(s[i]);
+        snapped = Clock::now();
+        if (snapped - saved >= std::chrono::hours(1)) save();
+    }
+
+    void tick() {
+        if (Clock::now() - snapped >= std::chrono::minutes(1)) snapshot();
+    }
+
+    void restore() {
+        at = snap_at, opt.t = at.t, opt.scale = at.scale;
+        torch::NoGradGuard no_grad;
+        opt.p.copy_(snap[0]), opt.m.copy_(snap[1]), opt.r.copy_(snap[2]), opt.c.copy_(snap[3]);
+        int64_t o = 0;
+        for (auto& q : best->parameters()) q.copy_(snap[4].slice(0, o, o + q.numel()).view_as(q)), o += q.numel();
+    }
+
+    void save() {
+        std::ofstream out(CHECKPOINT + ".tmp", std::ios::binary);
+        out.write((char*)&snap_at, sizeof snap_at);
+        for (auto& x : snap) out.write((char*)x.data_ptr(), x.nbytes());
+        out.close();
+        fs::rename(CHECKPOINT + ".tmp", CHECKPOINT);
+        saved = Clock::now();
+    }
+
+    void load() {
+        std::ifstream in(CHECKPOINT, std::ios::binary);
+        in.read((char*)&snap_at, sizeof snap_at);
+        for (auto& x : snap) in.read((char*)x.data_ptr(), x.nbytes());
+        restore();
+    }
+
+    void rollback() {
+        TORCH_CHECK(at.step != failed, "loss is not finite again at step ", at.step);
+        failed = at.step;
+        restore();
+    }
+};
 
 std::vector<float> value(ValueNet& net, const std::vector<Record>& r) {
     torch::NoGradGuard no_grad;
@@ -124,7 +190,7 @@ std::vector<std::string> lines(FILE* in, bool eval) {
     std::vector<std::string> v;
     char* line = nullptr;
     size_t cap = 0;
-    while (v.size() < 100000 && getline(&line, &cap, in) > 0)
+    while (v.size() < 10000 && getline(&line, &cap, in) > 0)
         if (eval || (std::string_view(line).starts_with("1. ") && strstr(line, "[%eval"))) v.emplace_back(line);
     free(line);
     return v;
@@ -133,31 +199,37 @@ std::vector<std::string> lines(FILE* in, bool eval) {
 void prepare() {
     if (fs::exists("data/ready")) return;
     std::vector<std::string> files;
-    int64_t budget = DATA_BYTES, n = 0;
+    int64_t n = 0;
     for (auto& e : fs::directory_iterator("data"))
-        if (e.path().extension() == ".zst") files.push_back(e.path()), budget -= e.file_size();
-    std::sort(files.rbegin(), files.rend());
-    std::stable_partition(files.begin(), files.end(), [](auto& f) { return f.find("_eval") != std::string::npos; });
+        if (e.path().extension() == ".zst") files.push_back(e.path());
+    std::vector<FILE*> in;
+    for (auto& f : files) in.push_back(popen(("zstd -dc " + f).c_str(), "r"));
+    std::vector<std::mutex> lock(files.size());
+    std::mutex out_lock;
     std::vector<std::ofstream> out;
     for (int i = 0; i < SHARDS; i++) out.emplace_back(shard(i), std::ios::binary);
     auto t0 = Clock::now();
-    for (auto& file : files) {
-        bool eval = file.find("_eval") != std::string::npos;
-        FILE* in = popen(("zstd -dc " + file).c_str(), "r");
-        for (auto batch = lines(in, eval); !batch.empty() && n * (int64_t)sizeof(Record) < budget;) {
-            auto next = std::async(std::launch::async, lines, in, eval);
-            std::vector<std::vector<Record>> recs(batch.size());
-            parallel(batch.size(), [&](int i) {
-                auto write = [&](const Board& b, double white) { recs[i].push_back(encode(b, b.white ? white : 1 - white)); };
-                eval ? eval_line(batch[i], write) : game_line(batch[i], write);
-            });
-            for (auto& v : recs)
-                for (auto& r : v) out[rng() % SHARDS].write((char*)&r, sizeof r), n++;
-            show(fmt("preparing data  %.0fM positions", n / 1e6), t0);
-            batch = next.get();
+    parallel(std::thread::hardware_concurrency(), [&](int w) {
+        for (size_t k = 0; k < files.size(); k++) {
+            size_t f = (w + k) % files.size();
+            bool eval = files[f].find("_eval") != std::string::npos;
+            for (;;) {
+                std::vector<std::string> batch;
+                {
+                    std::lock_guard g(lock[f]);
+                    batch = lines(in[f], eval);
+                }
+                if (batch.empty()) break;
+                std::vector<Record> recs;
+                auto write = [&](const Board& b, double white) { recs.push_back(encode(b, b.white ? white : 1 - white)); };
+                for (auto& s : batch) eval ? eval_line(s, write) : game_line(s, write);
+                std::lock_guard g(out_lock);
+                for (auto& r : recs) out[rng() % SHARDS].write((char*)&r, sizeof r), n++;
+                show(fmt("preparing data  %.0fM positions", n / 1e6), t0);
+            }
         }
-        pclose(in);
-    }
+    });
+    for (auto f : in) pclose(f);
     for (auto& o : out) o.close();
     std::ofstream("data/ready");
     printf("\n");
@@ -221,67 +293,87 @@ std::vector<double> play(int n, ValueNet a, ValueNet b, std::vector<Record>* out
 }
 
 // stage 1
-void stage1(ValueNet& net, AdamW& opt) {
+void stage1(Run& run) {
+    auto& at = run.at;
     std::vector<int> order(SHARDS);
     std::iota(order.begin(), order.end(), 0);
-    std::shuffle(order.begin(), order.end(), rng);
-    int64_t total = 0, step = 0;
-    for (int i = 0; i < SHARDS; i++) total += fs::file_size(shard(i)) / sizeof(Record) / BATCH;
-    float loss = 0;
+    std::shuffle(order.begin(), order.end(), std::mt19937_64{0});
+    std::vector<int64_t> first(SHARDS + 1);
+    for (int k = 0; k < SHARDS; k++) first[k + 1] = first[k] + fs::file_size(shard(order[k])) / sizeof(Record) / BATCH;
+    int64_t total = first[SHARDS];
     auto t0 = Clock::now();
-    for (int i : order) {
-        auto r = read(shard(i));
-        std::shuffle(r.begin(), r.end(), rng);
+    for (int k = 0; k < SHARDS; k++) {
+        if (at.step >= first[k + 1]) continue;
+        auto r = read(shard(order[k]));
+        std::shuffle(r.begin(), r.end(), std::mt19937_64(order[k]));
         auto data = gpu(r.data(), r.size());
-        for (int64_t j = 0; j + BATCH <= data.size(0); j += BATCH, step++) {
-            float l = train_step(net, opt, data.slice(0, j, j + BATCH), lr_at(step, total, LR1, WARMUP1));
-            loss = step ? 0.99 * loss + 0.01 * l : l;
-            if (step % 10) continue;
-            int done = 30 * step / total;
+        while (at.step < first[k + 1]) {
+            int64_t j = (at.step - first[k]) * BATCH;
+            float l = train_step(run.net, run.opt, data.slice(0, j, j + BATCH), lr_at(at.step, total, LR1, WARMUP1));
+            if (!std::isfinite(l)) {
+                run.rollback();
+                k = -1;
+                break;
+            }
+            at.loss = at.step ? 0.99 * at.loss + 0.01 * l : l;
+            at.step++;
+            run.tick();
+            if (at.step % 10) continue;
+            int done = 30 * at.step / total;
             show(fmt("stage 1  [%s%s] %5.1f%%  loss %.4f", std::string(done, '#').c_str(), std::string(30 - done, '.').c_str(),
-                     100.0 * step / total, loss), t0);
+                     100.0 * at.step / total, at.loss), t0);
         }
     }
-    save(net, WEIGHTS);
+    save(run.net, WEIGHTS);
+    copy(run.best, run.net);
+    at = {.stage = 2};
+    run.failed = -1;
+    run.snapshot();
+    run.save();
     printf("\n");
 }
 
 // stage 2
-void stage2(ValueNet& net, AdamW& opt) {
-    ValueNet best;
-    copy(best, net);
+void stage2(Run& run) {
+    auto& at = run.at;
     std::vector<Record> buffer;
     size_t head = 0;
-    int round = 1, best_round = 0;
-    float loss = 0, arena = 0;
+    float arena = 0;
     auto t0 = Clock::now();
     auto ui = [&](const char* phase) {
-        show(fmt("stage 2  round %d  %-9s  loss %.4f  arena %.0f%%  best round %d", round, phase, loss, 100 * arena, best_round), t0);
+        show(fmt("stage 2  round %ld  %-9s  loss %.4f  arena %.0f%%  best round %d", at.step + 1, phase, at.loss, 100 * arena, at.best_round), t0);
     };
-    for (;; round++) {
+    for (;;) {
+        run.tick();
         std::vector<Record> fresh;
-        play(GAMES, best, best, &fresh, [&] { ui("self-play"); });
+        play(GAMES, run.best, run.best, &fresh, [&] { ui("self-play"); });
         for (auto& r : fresh) buffer.size() < BUFFER ? buffer.push_back(r) : void(buffer[head++ % BUFFER] = r);
         auto old = read(shard(rng() % SHARDS));
         std::vector<Record> batch(BATCH);
-        for (int s = 0; s < STEPS; s++) {
+        bool ok = true;
+        for (int s = 0; s < STEPS && ok; s++) {
             for (int j = 0; j < BATCH; j++) batch[j] = j < BATCH / 2 ? buffer[rng() % buffer.size()] : old[rng() % old.size()];
-            float l = train_step(net, opt, gpu(batch.data(), BATCH), lr_at(s, STEPS, LR2, WARMUP2));
-            loss = loss ? 0.99 * loss + 0.01 * l : l;
+            float l = train_step(run.net, run.opt, gpu(batch.data(), BATCH), lr_at(s, STEPS, LR2, WARMUP2));
+            ok = std::isfinite(l);
+            at.loss = at.loss ? 0.99 * at.loss + 0.01 * l : l;
             ui("training");
         }
-        auto result = play(ARENA, net, best, nullptr, [&] { ui("arena"); });
+        if (!ok) {
+            run.rollback();
+            continue;
+        }
+        auto result = play(ARENA, run.net, run.best, nullptr, [&] { ui("arena"); });
         arena = 0;
         for (int i = 0; i < ARENA; i++) arena += (i % 2 ? 1 - result[i] : result[i]) / ARENA;
-        if (arena > WIN) copy(best, net), save(best, WEIGHTS), best_round = round;
+        at.step++;
+        if (arena > WIN) copy(run.best, run.net), save(run.best, WEIGHTS), at.best_round = at.step;
     }
 }
 
 int main() {
     prepare();
-    ValueNet net;
-    AdamW opt(net);
-    if (fs::exists(WEIGHTS)) load(net, WEIGHTS);
-    else stage1(net, opt);
-    stage2(net, opt);
+    Run run;
+    if (fs::exists(CHECKPOINT)) run.load();
+    if (run.at.stage == 1) stage1(run);
+    stage2(run);
 }
