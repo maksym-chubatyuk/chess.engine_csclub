@@ -4,6 +4,9 @@
 #include <numeric>
 #include <random>
 
+#include <ATen/cuda/CUDAGraph.h>
+#include <c10/cuda/CUDAGuard.h>
+
 #include "model.h"
 #include "record.h"
 
@@ -26,17 +29,16 @@ std::string hms(double seconds) {
 }
 
 struct AdamW {
-    const double B1 = 0.9, B2 = 0.95, EPS = 1e-8, WD = 0.1;
-    torch::Tensor p, g, m, r, c, decay;
-    double scale = 4096;
-    int t = 0;
+    torch::Tensor p, g, m, r, c, decay, state;
 
     AdamW(Net& net) {
         int64_t n = 0, at = 0;
         for (auto& q : net->parameters()) n += q.numel();
+        TORCH_CHECK(n % 8 == 0);
         auto o = torch::TensorOptions().dtype(torch::kHalf).device(DEVICE);
         p = torch::empty({n}, o), g = torch::zeros({n}, o), m = torch::zeros({n}, o), r = torch::zeros({n}, o), c = torch::zeros({n}, o);
-        decay = torch::zeros({n}, o.dtype(torch::kFloat));
+        decay = torch::zeros({n}, o.dtype(torch::kUInt8));
+        state = torch::tensor({4096.0f, 0.0f, 0.0f, 0.0f}).to(DEVICE);
         torch::NoGradGuard no_grad;
         for (auto& kv : net->named_parameters()) {
             auto q = kv.value();
@@ -49,29 +51,7 @@ struct AdamW {
         }
     }
 
-    void rescale(double f) {
-        scale *= f;
-        m.mul_(f), r.mul_(f);
-    }
-
-    void step(double lr) {
-        torch::NoGradGuard no_grad;
-        double top = g.abs().max().item<double>();
-        if (!std::isfinite(top)) return rescale(1.0 / 16);
-        t++;
-        double bc1 = 1 - std::pow(B1, t), bc2 = 1 - std::pow(B2, t);
-        auto gf = g.to(torch::kFloat);
-        auto mf = m.to(torch::kFloat).lerp_(gf, 1 - B1);
-        auto rf = (r.to(torch::kFloat).square() * B2 + gf.square() * (1 - B2)).sqrt();
-        m.copy_(mf);
-        r.copy_(rf);
-        auto pf = p.to(torch::kFloat);
-        auto u = mf / bc1 / (rf / std::sqrt(bc2) + EPS * scale) * -lr - decay * pf * (lr * WD) + c.to(torch::kFloat);
-        auto n = (pf + u).to(torch::kHalf);
-        c.copy_(u - (n.to(torch::kFloat) - pf));
-        p.copy_(n);
-        rescale(std::min(2.0, std::exp2(13 - std::floor(std::log2(top)))));
-    }
+    void step() { adamw(p.data_ptr(), g.data_ptr(), m.data_ptr(), r.data_ptr(), c.data_ptr(), decay.data_ptr(), p.numel(), state.data_ptr<float>(), stream()); }
 };
 
 void save(Net& net, const std::string& path) {
@@ -105,7 +85,8 @@ struct Progress {
 };
 
 struct Run {
-    Net net;
+    Model model{BATCH};
+    Net net = model.net;
     AdamW opt{net};
     Progress at, snap_at;
     std::vector<torch::Tensor> snap;
@@ -120,7 +101,8 @@ struct Run {
     }
 
     void snapshot() {
-        at.t = opt.t, at.scale = opt.scale, snap_at = at;
+        auto st = opt.state.cpu();
+        at.scale = st[0].item<float>(), at.t = st[1].item<float>(), snap_at = at;
         auto s = state();
         for (size_t i = 0; i < s.size(); i++) snap[i].copy_(s[i]);
         snapped = Clock::now();
@@ -132,8 +114,9 @@ struct Run {
     }
 
     void restore() {
-        at = snap_at, opt.t = at.t, opt.scale = at.scale;
+        at = snap_at;
         torch::NoGradGuard no_grad;
+        opt.state.copy_(torch::tensor({(float)at.scale, (float)at.t, 0.0f, 0.0f}));
         auto s = state();
         for (size_t i = 0; i < s.size(); i++) s[i].copy_(snap[i]);
     }
@@ -162,31 +145,10 @@ struct Run {
     }
 };
 
-torch::Tensor hl_gauss(const torch::Tensor& logits, const torch::Tensor& target) {
-    auto edges = torch::linspace(0, 1, BINS + 1, target.options());
-    auto cdf = torch::erf((edges - target.unsqueeze(1)) / (0.75 / BINS * std::sqrt(2.0)));
-    auto p = cdf.slice(1, 1) - cdf.slice(1, 0, BINS);
-    return -(p / p.sum(1, true) * logits.to(torch::kFloat).log_softmax(1)).sum(1).mean();
-}
-
-std::vector<float> train_step(Net& net, AdamW& opt, const torch::Tensor& r, double lr) {
-    auto sq = r.slice(1, 0, 32).to(torch::kLong);
-    auto u16 = [&](int i) { return r.select(1, i).to(torch::kLong) + r.select(1, i + 1).to(torch::kLong) * 256; };
-    auto codes = torch::stack({sq.bitwise_and(15), sq.bitwise_right_shift(4)}, 2).view({-1, SQUARES});
-    auto move = u16(34), source = r.select(1, 37).to(torch::kLong);
-    opt.g.zero_();
-    auto [policy, value] = net->forward(codes, r.select(1, 36).to(torch::kHalf) / 100);
-    auto v = value.gather(1, source.view({-1, 1, 1}).expand({-1, 1, BINS})).squeeze(1);
-    auto value_loss = hl_gauss(v, u16(32).to(torch::kFloat) / 65535);
-    auto policy_loss = torch::nn::functional::cross_entropy(policy.to(torch::kFloat), move);
-    ((value_loss + policy_loss) * opt.scale).backward();
-    opt.step(lr);
-    auto s = torch::stack({value_loss, policy_loss, (policy.argmax(1) == move).to(torch::kFloat).mean()}).cpu();
-    return {s[0].item<float>(), s[1].item<float>(), s[2].item<float>()};
-}
-
 int main() {
     TORCH_CHECK(fs::exists("data/ready"), "no data yet, run: make data/ready");
+    auto side = at::cuda::getStreamFromPool();
+    c10::cuda::CUDAStreamGuard guard(side);
     Run run;
     if (fs::exists(CHECKPOINT)) run.load();
     auto& at = run.at;
@@ -196,7 +158,13 @@ int main() {
     int64_t total = 0;
     for (int k = 0; k < SHARDS; k++) total += fs::file_size(shard(k)) / sizeof(Record) / BATCH;
     int loaded = -1;
-    torch::Tensor data, perm;
+    torch::Tensor data, perm, batch = torch::empty({BATCH, (int64_t)sizeof(Record)}, torch::TensorOptions().dtype(torch::kUInt8).device(DEVICE)), stats;
+    at::cuda::CUDAGraph graph;
+    int warm = 0;
+    auto train = [&] {
+        stats = run.model.step(batch, run.opt.state);
+        run.opt.step();
+    };
     double rate = 0;
     while (at.shard < SHARDS) {
         auto t0 = Clock::now();
@@ -213,7 +181,13 @@ int main() {
             continue;
         }
         double lr = LR * std::min(1.0, (at.step + 1.0) / WARMUP) * 0.5 * (1 + std::cos(M_PI * at.step / total));
-        auto s = train_step(run.net, run.opt, data.index_select(0, perm.slice(0, at.offset, at.offset + BATCH)), lr);
+        at::index_select_out(batch, data, 0, perm.slice(0, at.offset, at.offset + BATCH));
+        run.opt.state.slice(0, 3).fill_(lr);
+        if (warm == 3) graph.capture_begin(), train(), graph.capture_end();
+        if (warm++ < 3) train();
+        else graph.replay();
+        auto h = stats.cpu();
+        auto s = h.data_ptr<float>();
         if (!std::isfinite(s[0] + s[1])) {
             run.rollback();
             continue;
