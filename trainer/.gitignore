@@ -1,4 +1,6 @@
 /trainer
+/build
 /data/
 /libtorch/
 /checkpoint.bin*
+/weights.safetensors

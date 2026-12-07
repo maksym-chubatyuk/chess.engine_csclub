@@ -2,9 +2,10 @@
 #include <torch/torch.h>
 #include <fstream>
 
-const int SQUARES = 64, PLANES = 18, D_MODEL = 320, LAYERS = 10, HEADS = 10, FFN_HIDDEN = 768;
-const int HEAD_TOKEN_DIM = 32, HEAD_HIDDEN = 256, BINS = 128;
+const int SQUARES = 64, MOVES = SQUARES * SQUARES, CODES = 16, D_MODEL = 256, LAYERS = 13, HEADS = 8, HEAD_DIM = 32, FFN_HIDDEN = 768;
+const int SMOL_TOKEN = 16, SMOL_HIDDEN = 128, SMOL_GEN = 128, POLICY_DIM = 256, VALUE_TOKEN = 32, VALUE_HIDDEN = 256, BINS = 128, SOURCES = 2;
 const double NORM_EPS = 1e-6;
+const auto DEVICE = torch::cuda::is_available() ? torch::kCUDA : torch::kCPU;
 
 torch::Tensor mm16(const torch::Tensor& a, const torch::Tensor& b) {
     auto& c = at::globalContext();
@@ -31,154 +32,57 @@ torch::Tensor project(const torch::Tensor& w, const torch::Tensor& x) {
     return F16Linear::apply(x.reshape({-1, x.size(-1)}), w).view(shape);
 }
 
-struct RMSNormImpl : torch::nn::Module {
-    torch::Tensor weight = register_parameter("weight", torch::ones(D_MODEL));
-    torch::Tensor forward(const torch::Tensor& x) { return torch::rms_norm(x, {D_MODEL}, weight, NORM_EPS); }
+torch::Tensor rms(const torch::Tensor& x, const torch::Tensor& w) { return torch::rms_norm(x, {x.size(-1)}, w, NORM_EPS); }
+
+struct Layer {
+    torch::Tensor norm1, smol_token, smol_fc, smol_norm1, smol_gen, smol_norm2, bias, qkv, proj, norm2, gate_up, down;
 };
-TORCH_MODULE(RMSNorm);
 
-torch::nn::Linear dense(int in, int out, bool bias = true) {
-    return torch::nn::Linear(torch::nn::LinearOptions(in, out).bias(bias));
-}
+struct NetImpl : torch::nn::Module {
+    torch::Tensor add(const std::string& name, const torch::Tensor& t) { return register_parameter(name, t); }
+    torch::Tensor w(const std::string& name, int out, int in, double gain = 1) { return add(name, torch::randn({out, in}) * (gain / std::sqrt(in))); }
 
-struct BlockImpl : torch::nn::Module {
-    RMSNorm norm1 = register_module("norm1", RMSNorm());
-    torch::nn::Linear qkv = register_module("qkv", dense(D_MODEL, 3 * D_MODEL, false));
-    torch::Tensor attn_bias = register_parameter("attn_bias", torch::zeros({HEADS, SQUARES, SQUARES}));
-    torch::nn::Linear proj = register_module("proj", dense(D_MODEL, D_MODEL, false));
-    RMSNorm norm2 = register_module("norm2", RMSNorm());
-    torch::nn::Linear gate_up = register_module("gate_up", dense(D_MODEL, 2 * FFN_HIDDEN, false));
-    torch::nn::Linear down = register_module("down", dense(FFN_HIDDEN, D_MODEL, false));
+    torch::Tensor embed = w("embed", D_MODEL, CODES), pos = add("pos", torch::randn({SQUARES, D_MODEL}) * 0.1), halfmove = add("halfmove", torch::zeros(D_MODEL));
+    torch::Tensor smol_out = w("smol_out", SQUARES * SQUARES, SMOL_GEN, 0.1);
+    std::vector<Layer> layers;
+    torch::Tensor norm = add("norm", torch::ones(D_MODEL));
+    torch::Tensor policy_q = w("policy_q", POLICY_DIM, D_MODEL), policy_k = w("policy_k", POLICY_DIM, D_MODEL);
+    torch::Tensor value_token = w("value_token", VALUE_TOKEN, D_MODEL), value_fc = w("value_fc", VALUE_HIDDEN, SQUARES * VALUE_TOKEN);
+    torch::Tensor value_fc_bias = add("value_fc_bias", torch::zeros(VALUE_HIDDEN)), value_out = w("value_out", SOURCES * BINS, VALUE_HIDDEN);
+    torch::Tensor value_out_bias = add("value_out_bias", torch::zeros(SOURCES * BINS));
 
-    torch::Tensor forward(torch::Tensor x) {
-        auto b = x.size(0);
-        auto q = project(qkv->weight, norm1(x)).chunk(3, -1);
-        for (auto& t : q) t = t.view({b, SQUARES, HEADS, D_MODEL / HEADS}).transpose(1, 2);
-        auto a = torch::scaled_dot_product_attention(q[0], q[1], q[2], attn_bias);
-        x = x + project(proj->weight, a.transpose(1, 2).reshape({b, SQUARES, D_MODEL}));
-        auto h = norm2(x);
-        auto w = gate_up->weight.chunk(2);
-        return x + project(down->weight, torch::silu(project(w[0], h)) * project(w[1], h));
-    }
-};
-TORCH_MODULE(Block);
-
-struct ValueNetImpl : torch::nn::Module {
-    torch::nn::Linear embed = register_module("embed", dense(PLANES, D_MODEL));
-    torch::Tensor pos = register_parameter("pos", torch::randn({SQUARES, D_MODEL}) * 0.02);
-    torch::nn::ModuleList blocks = register_module("blocks", torch::nn::ModuleList());
-    RMSNorm norm = register_module("norm", RMSNorm());
-    torch::nn::Linear head_token = register_module("head_token", dense(D_MODEL, HEAD_TOKEN_DIM));
-    torch::nn::Linear head_fc = register_module("head_fc", dense(SQUARES * HEAD_TOKEN_DIM, HEAD_HIDDEN));
-    torch::nn::Linear head_out = register_module("head_out", dense(HEAD_HIDDEN, BINS));
-
-    ValueNetImpl() {
-        for (int i = 0; i < LAYERS; i++) blocks->push_back(Block());
-        to(torch::kCUDA, torch::kHalf);
-    }
-
-    torch::Tensor forward(const torch::Tensor& tokens) {
-        auto x = embed(tokens.to(torch::kHalf)) + pos;
-        for (auto& block : *blocks) x = block->as<BlockImpl>()->forward(x);
-        x = head_token(norm(x)).flatten(1);
-        return head_out(torch::silu(head_fc(x)));
-    }
-};
-TORCH_MODULE(ValueNet);
-
-torch::Tensor tokens(const torch::Tensor& x) {
-    auto pieces = torch::one_hot(x.slice(1, 0, 64).to(torch::kLong), 13).slice(2, 1);
-    auto castle = x.select(1, 64).to(torch::kLong).unsqueeze(1).bitwise_right_shift(torch::arange(4, x.device())).bitwise_and(1);
-    auto ep = torch::one_hot(x.select(1, 65).to(torch::kLong), 65).slice(1, 0, 64).unsqueeze(2);
-    auto halfmove = (x.select(1, 66).to(torch::kDouble) / 100).to(torch::kFloat).view({-1, 1, 1});
-    return torch::cat({pieces.to(torch::kFloat), castle.unsqueeze(1).expand({-1, 64, 4}).to(torch::kFloat),
-                       ep.to(torch::kFloat), halfmove.expand({-1, 64, 1})}, 2);
-}
-
-torch::Tensor targets(const torch::Tensor& x) { return x.slice(1, 68, 72).contiguous().view(torch::kFloat).squeeze(1); }
-
-torch::Tensor hl_gauss(const torch::Tensor& logits, const torch::Tensor& target) {
-    auto edges = torch::linspace(0, 1, BINS + 1, target.options());
-    auto cdf = torch::erf((edges - target.unsqueeze(1)) / (0.75 / BINS * std::sqrt(2.0)));
-    auto p = cdf.slice(1, 1) - cdf.slice(1, 0, BINS);
-    return -(p / p.sum(1, true) * logits.to(torch::kFloat).log_softmax(1)).sum(1).mean();
-}
-
-struct AdamW {
-    const double B1 = 0.9, B2 = 0.95, EPS = 1e-8, WD = 0.01;
-    torch::Tensor p, g, m, r, c, decay;
-    double scale = 4096;
-    int t = 0;
-
-    AdamW(ValueNet& net) {
-        int64_t n = 0, at = 0;
-        for (auto& q : net->parameters()) n += q.numel();
-        auto o = torch::TensorOptions().dtype(torch::kHalf).device(torch::kCUDA);
-        p = torch::empty({n}, o), g = torch::zeros({n}, o), m = torch::zeros({n}, o), r = torch::zeros({n}, o), c = torch::zeros({n}, o);
-        decay = torch::zeros({n}, o.dtype(torch::kFloat));
-        torch::NoGradGuard no_grad;
-        for (auto& kv : net->named_parameters()) {
-            auto& name = kv.key();
-            auto q = kv.value();
-            int64_t k = q.numel();
-            p.slice(0, at, at + k).copy_(q.flatten());
-            q.set_data(p.slice(0, at, at + k).view_as(q));
-            q.mutable_grad() = g.slice(0, at, at + k).view_as(q);
-            decay.slice(0, at, at + k).fill_(name.find("norm") == std::string::npos && name != "pos" && name.find("attn_bias") == std::string::npos);
-            at += k;
+    NetImpl() {
+        double out_gain = 1 / std::sqrt(2.0 * LAYERS);
+        for (int i = 0; i < LAYERS; i++) {
+            auto n = "l" + std::to_string(i) + "_";
+            layers.push_back({add(n + "norm1", torch::ones(D_MODEL)), w(n + "smol_token", SMOL_TOKEN, D_MODEL),
+                              w(n + "smol_fc", SMOL_HIDDEN, SQUARES * SMOL_TOKEN), add(n + "smol_norm1", torch::ones(SMOL_HIDDEN)),
+                              w(n + "smol_gen", HEADS * SMOL_GEN, SMOL_HIDDEN), add(n + "smol_norm2", torch::ones(SMOL_GEN)),
+                              add(n + "bias", torch::zeros({HEADS, SQUARES, SQUARES})), w(n + "qkv", 3 * D_MODEL, D_MODEL),
+                              w(n + "proj", D_MODEL, D_MODEL, out_gain), add(n + "norm2", torch::ones(D_MODEL)),
+                              w(n + "gate_up", 2 * FFN_HIDDEN, D_MODEL), w(n + "down", D_MODEL, FFN_HIDDEN, out_gain)});
         }
+        to(DEVICE, torch::kHalf);
     }
 
-    void rescale(double f) {
-        scale *= f;
-        m.mul_(f), r.mul_(f);
-    }
-
-    void step(double lr) {
-        torch::NoGradGuard no_grad;
-        double top = g.abs().max().item<double>();
-        if (!std::isfinite(top)) return rescale(1.0 / 16);
-        t++;
-        double bc1 = 1 - std::pow(B1, t), bc2 = 1 - std::pow(B2, t);
-        auto gf = g.to(torch::kFloat);
-        auto mf = m.to(torch::kFloat).lerp_(gf, 1 - B1);
-        auto rf = (r.to(torch::kFloat).square() * B2 + gf.square() * (1 - B2)).sqrt();
-        m.copy_(mf);
-        r.copy_(rf);
-        auto pf = p.to(torch::kFloat);
-        auto u = mf / bc1 / (rf / std::sqrt(bc2) + EPS * scale) * -lr - decay * pf * (lr * WD) + c.to(torch::kFloat);
-        auto n = (pf + u).to(torch::kHalf);
-        c.copy_(u - (n.to(torch::kFloat) - pf));
-        p.copy_(n);
-        rescale(std::min(2.0, std::exp2(13 - std::floor(std::log2(top)))));
+    std::pair<torch::Tensor, torch::Tensor> forward(const torch::Tensor& codes, const torch::Tensor& halfmoves) {
+        auto b = codes.size(0);
+        auto x = project(embed, torch::one_hot(codes, CODES).to(torch::kHalf)) + pos + halfmoves.view({b, 1, 1}) * halfmove;
+        for (auto& l : layers) {
+            auto h = rms(x, l.norm1);
+            auto s = rms(torch::silu(project(l.smol_fc, project(l.smol_token, h).flatten(1))), l.smol_norm1);
+            s = rms(project(l.smol_gen, s).view({b, HEADS, SMOL_GEN}), l.smol_norm2);
+            auto bias = project(smol_out, s).view({b, HEADS, SQUARES, SQUARES}) + l.bias;
+            auto q = project(l.qkv, h).view({b, SQUARES, 3, HEADS, HEAD_DIM}).permute({2, 0, 3, 1, 4});
+            auto a = torch::scaled_dot_product_attention(q[0], q[1], q[2], bias);
+            x = x + project(l.proj, a.transpose(1, 2).reshape({b, SQUARES, D_MODEL}));
+            auto gu = project(l.gate_up, rms(x, l.norm2)).chunk(2, -1);
+            x = x + project(l.down, torch::silu(gu[0]) * gu[1]);
+        }
+        x = rms(x, norm);
+        auto policy = torch::matmul(project(policy_q, x) * (1 / std::sqrt(POLICY_DIM)), project(policy_k, x).transpose(1, 2)).view({b, MOVES});
+        auto v = torch::silu(project(value_fc, project(value_token, x).flatten(1)) + value_fc_bias);
+        return {policy, (project(value_out, v) + value_out_bias).view({b, SOURCES, BINS})};
     }
 };
-
-void copy(ValueNet& dst, ValueNet& src) {
-    torch::NoGradGuard no_grad;
-    auto d = dst->parameters(), s = src->parameters();
-    for (size_t i = 0; i < d.size(); i++) d[i].copy_(s[i]);
-}
-
-void save(ValueNet& net, const std::string& path) {
-    std::string header = "{";
-    std::vector<torch::Tensor> data;
-    size_t offset = 0;
-    for (auto& kv : net->named_parameters()) {
-        auto t = kv.value().detach().to(torch::kCPU).contiguous();
-        std::string shape;
-        for (auto d : t.sizes()) shape += (shape.empty() ? "" : ",") + std::to_string(d);
-        header += (offset ? "," : "") + std::string("\"") + kv.key() + "\":{\"dtype\":\"F16\",\"shape\":[" + shape +
-                  "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + t.nbytes()) + "]}";
-        offset += t.nbytes();
-        data.push_back(t);
-    }
-    header += "}";
-    header.resize((header.size() + 7) / 8 * 8, ' ');
-    uint64_t size = header.size();
-    std::ofstream out(path + ".tmp", std::ios::binary);
-    out.write((char*)&size, 8).write(header.data(), size);
-    for (auto& t : data) out.write((char*)t.data_ptr(), t.nbytes());
-    out.close();
-    std::rename((path + ".tmp").c_str(), path.c_str());
-}
+TORCH_MODULE(Net);

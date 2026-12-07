@@ -1,11 +1,18 @@
 LIBTORCH ?= $(abspath libtorch)
-CXXFLAGS = -O3 -march=native -std=c++20 -isystem $(LIBTORCH)/include -isystem $(LIBTORCH)/include/torch/csrc/api/include
+CXXFLAGS = -O3 -march=native -std=c++20
+TORCH = -isystem $(LIBTORCH)/include -isystem $(LIBTORCH)/include/torch/csrc/api/include
 LDLIBS = -L$(LIBTORCH)/lib -Wl,-rpath,$(LIBTORCH)/lib -Wl,--no-as-needed -ltorch_cuda -Wl,--as-needed -ltorch -ltorch_cpu -lc10
 
-run: trainer
+run: trainer data/ready
 	./trainer
 
-trainer: main.cpp chess.h model.h
-	$(CXX) $(CXXFLAGS) main.cpp -o $@ $(LDLIBS)
+data/ready: build
+	./build
+
+build: build.cpp record.h binpack/*.h
+	$(CXX) $(CXXFLAGS) build.cpp -o $@ -lpthread
+
+trainer: main.cpp model.h record.h
+	$(CXX) $(CXXFLAGS) $(TORCH) main.cpp -o $@ $(LDLIBS)
 
 .PHONY: run
