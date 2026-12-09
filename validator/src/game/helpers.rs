@@ -68,10 +68,10 @@ impl std::fmt::Display for GameStatus {
 pub struct CastlingRights(pub u8);
 
 impl CastlingRights {
-    pub const WHITE_QUEENSIDE: Self = CastlingRights(0b0001);
-    pub const WHITE_KINGSIDE: Self = CastlingRights(0b0010);
-    pub const BLACK_QUEENSIDE: Self = CastlingRights(0b0100);
-    pub const BLACK_KINGSIDE: Self = CastlingRights(0b1000);
+    pub const WHITE_KINGSIDE: Self = CastlingRights(0b0001);
+    pub const WHITE_QUEENSIDE: Self = CastlingRights(0b0010);
+    pub const BLACK_KINGSIDE: Self = CastlingRights(0b0100);
+    pub const BLACK_QUEENSIDE: Self = CastlingRights(0b1000);
 
     pub const ANY_WHITE: Self = CastlingRights(0b0011);
     pub const ANY_BLACK: Self = CastlingRights(0b1100);
@@ -83,6 +83,17 @@ impl CastlingRights {
 
     pub fn revoke(&mut self, right: Self) {
         self.0 &= !right.0;
+    }
+}
+
+impl fmt::Display for CastlingRights {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const RIGHT_STRINGS: [&str; 16] = [
+            "-", "K", "Q", "KQ", "k", "Kk", "Qk", "KQk", "q", "Kq", "Qq", "KQq", "kq", "Kkq",
+            "Qkq", "KQkq",
+        ];
+
+        f.write_str(RIGHT_STRINGS[(self.0) as usize])
     }
 }
 

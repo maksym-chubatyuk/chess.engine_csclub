@@ -16,6 +16,7 @@ pub struct GameState {
 
     // TODO: Threefold repetition
     halfmove_clock: u8,
+    move_counter: u8,
     en_passant_square: Option<u8>,
 }
 
@@ -44,6 +45,7 @@ impl GameState {
             ],
             player_turn: Color::White,
             castling_rights: CastlingRights::ANY,
+            move_counter: 1,
             halfmove_clock: 0,
             en_passant_square: None,
         }
@@ -66,6 +68,67 @@ impl GameState {
             }
         }
         None
+    }
+
+    pub fn fen(&self) -> String {
+        let mut result = String::new();
+        for rank in (0..8).rev() {
+            let mut empty_counter = 0;
+
+            for file in 0..8 {
+                if let Some((color, piece)) = self.get_piece_on(1 << (rank * 8 + file)) {
+                    if empty_counter > 0 {
+                        result.push(char::from_digit(empty_counter, 10).unwrap());
+                        empty_counter = 0;
+                    }
+
+                    let mut symbol = match piece {
+                        Piece::Pawn => 'P',
+                        Piece::Knight => 'N',
+                        Piece::Bishop => 'B',
+                        Piece::Rook => 'R',
+                        Piece::Queen => 'Q',
+                        Piece::King => 'K',
+                    };
+
+                    if matches!(color, Color::Black) {
+                        symbol = symbol.to_ascii_lowercase();
+                    }
+
+                    result.push(symbol);
+                } else {
+                    empty_counter += 1;
+                }
+            }
+
+            if empty_counter > 0 {
+                result.push(char::from_digit(empty_counter, 10).unwrap());
+            }
+
+            if rank > 0 {
+                result.push('/');
+            }
+        }
+
+        result.push_str({
+            match self.player_turn {
+                Color::White => " w",
+                Color::Black => " b",
+            }
+        });
+
+        result.push_str(&format!(" {} ", self.castling_rights));
+
+        let en_passant = self
+            .en_passant_square
+            .and_then(|sq| mask_to_square(1u64 << sq))
+            .unwrap_or_else(|| "-".to_string());
+
+        result.push_str(&en_passant);
+
+        result.push_str(&format!(" {} {}", self.halfmove_clock, self.move_counter));
+
+        result
     }
 
     pub fn is_valid(&self) -> bool {
@@ -93,6 +156,9 @@ impl GameState {
         };
 
         self.halfmove_clock += 1;
+        if matches!(color, Color::Black) {
+            self.move_counter += 1;
+        }
 
         // Handle en passant capture
         if matches!(piece, Piece::Pawn) {

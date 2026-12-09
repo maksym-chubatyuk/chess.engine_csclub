@@ -44,6 +44,11 @@ mod validator {
             }
         }
 
+        /// Returns the board's state in FEN notation
+        fn fen(&self) -> String {
+            self.internal_state.fen()
+        }
+
         fn print(&self) {
             println!("{}", self.internal_state);
         }
