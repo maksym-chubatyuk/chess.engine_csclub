@@ -13,7 +13,7 @@
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
-const std::string WEIGHTS = "weights.safetensors", CHECKPOINT = "checkpoint.bin";
+const std::string WEIGHTS = "../weights.safetensors", CHECKPOINT = "checkpoint.bin";
 const int BATCH = 512, WARMUP = 2000;
 const double LR = 5e-4;
 

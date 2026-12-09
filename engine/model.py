@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -5,6 +7,7 @@ from safetensors.torch import load_file
 
 PIECES = "PNBRQKpnbrqk"
 BATCH = 1024
+WEIGHTS = Path(__file__).resolve().parent.parent / "weights.safetensors"
 
 
 def square(name):
@@ -43,7 +46,7 @@ def rms(x, w):
 
 
 class Net:
-    def __init__(self, path):
+    def __init__(self, path=WEIGHTS):
         self.device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
         self.dtype = torch.float32 if self.device == "cpu" else torch.float16
         self.w = {k: v.to(self.device, self.dtype) for k, v in load_file(path).items()}
