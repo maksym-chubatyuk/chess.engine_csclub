@@ -47,7 +47,7 @@ def rms(x, w):
 
 class Net:
     def __init__(self, path=WEIGHTS):
-        self.device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+        self.device = "mps" if torch.backends.mps.is_available() else "cpu"
         self.dtype = torch.float32 if self.device == "cpu" else torch.float16
         self.w = {k: v.to(self.device, self.dtype) for k, v in load_file(path).items()}
         self.layers = sum(k.endswith("_qkv") for k in self.w)
