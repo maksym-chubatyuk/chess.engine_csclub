@@ -1,5 +1,5 @@
 # CS Club Chess Engine
-
+A custom-trained chess engine built for our school's computer science club
 ## Play against it
 
 Needs [uv](https://docs.astral.sh/uv/). From the project root:
