@@ -20,8 +20,8 @@ dependencies = [
     { name = "safetensors" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
     { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
-    { name = "validator", version = "0.6.0", source = { path = "validator/wheels/validator-0.6.0-cp314-cp314-macosx_11_0_arm64.whl" }, marker = "sys_platform != 'linux'" },
-    { name = "validator", version = "0.6.0", source = { path = "validator/wheels/validator-0.6.0-cp314-cp314-manylinux_2_34_x86_64.whl" }, marker = "sys_platform == 'linux'" },
+    { name = "validator", version = "0.7.0", source = { path = "validator/wheels/validator-0.7.0-cp314-cp314-macosx_11_0_arm64.whl" }, marker = "sys_platform != 'linux'" },
+    { name = "validator", version = "0.7.0", source = { path = "validator/wheels/validator-0.7.0-cp314-cp314-manylinux_2_34_x86_64.whl" }, marker = "sys_platform == 'linux'" },
 ]
 
 [package.metadata]
@@ -32,8 +32,8 @@ requires-dist = [
     { name = "torch", marker = "sys_platform != 'linux'", specifier = ">=2.5" },
     { name = "torch", marker = "sys_platform == 'linux'", specifier = ">=2.5", index = "https://download.pytorch.org/whl/cpu" },
     { name = "validator", marker = "sys_platform != 'darwin' and sys_platform != 'linux'" },
-    { name = "validator", marker = "sys_platform == 'darwin'", path = "validator/wheels/validator-0.6.0-cp314-cp314-macosx_11_0_arm64.whl" },
-    { name = "validator", marker = "sys_platform == 'linux'", path = "validator/wheels/validator-0.6.0-cp314-cp314-manylinux_2_34_x86_64.whl" },
+    { name = "validator", marker = "sys_platform == 'darwin'", path = "validator/wheels/validator-0.7.0-cp314-cp314-macosx_11_0_arm64.whl" },
+    { name = "validator", marker = "sys_platform == 'linux'", path = "validator/wheels/validator-0.7.0-cp314-cp314-manylinux_2_34_x86_64.whl" },
 ]
 
 [[package]]
@@ -306,22 +306,22 @@ wheels = [
 
 [[package]]
 name = "validator"
-version = "0.6.0"
-source = { path = "validator/wheels/validator-0.6.0-cp314-cp314-macosx_11_0_arm64.whl" }
+version = "0.7.0"
+source = { path = "validator/wheels/validator-0.7.0-cp314-cp314-macosx_11_0_arm64.whl" }
 resolution-markers = [
     "sys_platform == 'darwin'",
 ]
 wheels = [
-    { filename = "validator-0.6.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:f4553feda706157225e1fbb2140f9ab0e35dff8ce2ce491c8756a67b89b9e804" },
+    { filename = "validator-0.7.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:cc302edf81cadf0f0f20a4d2f99ef8c524db57e1ea8189be22bcef130c5ca3b9" },
 ]
 
 [[package]]
 name = "validator"
-version = "0.6.0"
-source = { path = "validator/wheels/validator-0.6.0-cp314-cp314-manylinux_2_34_x86_64.whl" }
+version = "0.7.0"
+source = { path = "validator/wheels/validator-0.7.0-cp314-cp314-manylinux_2_34_x86_64.whl" }
 resolution-markers = [
     "sys_platform == 'linux'",
 ]
 wheels = [
-    { filename = "validator-0.6.0-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "sha256:9f02d239a8cb6799564e35b1f657996f20152d9e7c5cae6d6060f7a41065ce1d" },
+    { filename = "validator-0.7.0-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "sha256:0de2d0193f7a1627d5bac7b3dca07aaa39a1ad5ee75a7cd97a0cb95e9090e81b" },
 ]

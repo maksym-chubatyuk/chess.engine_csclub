@@ -37,6 +37,7 @@
           python314Packages.torch
           python314Packages.safetensors
           pyright
+          uv
 
           rustToolchain
 
