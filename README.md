@@ -1,3 +1,5 @@
+# CS Club Chess Engine
+
 ## Play against it
 
 Needs [uv](https://docs.astral.sh/uv/). From the project root:
