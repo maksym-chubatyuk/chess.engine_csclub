@@ -4,7 +4,7 @@ mod helpers;
 // this should probably be private later
 pub mod pieces;
 
-use checks::is_king_in_check;
+use checks::is_square_threatened_by;
 pub use helpers::*;
 use std::fmt;
 
@@ -136,11 +136,58 @@ impl GameState {
         // We need to invert the color because after the move is made, the color is inverted automatically
         // so it would fail if the player put the other in check but be fine if they put themselves
         // in check
-        !is_king_in_check(self, self.player_turn.invert()).unwrap_or(true)
+        let king = self.get_piece(self.player_turn.invert(), Piece::King);
+        !is_square_threatened_by(self, self.player_turn, king).unwrap_or(true)
+    }
+
+    fn get_castling_moves(&self, color: Color) -> u64 {
+        let mut moves = 0u64;
+        let occupied = self.get_color_pieces(Color::White) | self.get_color_pieces(Color::Black);
+        let enemy = color.invert();
+
+        match color {
+            Color::White => {
+                if is_square_threatened_by(self, enemy, 0x10).unwrap_or(true) {
+                    return 0;
+                }
+                if self.castling_rights.has(CastlingRights::WHITE_KINGSIDE)
+                    && (occupied & 0x60) == 0
+                    && !is_square_threatened_by(self, enemy, 0x20).unwrap_or(true)
+                {
+                    moves |= 0x40; // g1
+                }
+                if self.castling_rights.has(CastlingRights::WHITE_QUEENSIDE)
+                    && (occupied & 0x0E) == 0
+                    && !is_square_threatened_by(self, enemy, 0x08).unwrap_or(true)
+                {
+                    moves |= 0x04; // c1
+                }
+            }
+            Color::Black => {
+                if is_square_threatened_by(self, enemy, 0x1000000000000000).unwrap_or(true) {
+                    return 0;
+                }
+                if self.castling_rights.has(CastlingRights::BLACK_KINGSIDE)
+                    && (occupied & 0x6000000000000000) == 0
+                    && !is_square_threatened_by(self, enemy, 0x2000000000000000).unwrap_or(true)
+                {
+                    moves |= 0x4000000000000000; // g8
+                }
+                if self.castling_rights.has(CastlingRights::BLACK_QUEENSIDE)
+                    && (occupied & 0x0E00000000000000) == 0
+                    && !is_square_threatened_by(self, enemy, 0x0800000000000000).unwrap_or(true)
+                {
+                    moves |= 0x0400000000000000; // c8
+                }
+            }
+        }
+        moves
     }
 
     pub fn status(&self) -> GameStatus {
-        let check = is_king_in_check(self, self.player_turn).unwrap_or(true);
+        let king = self.get_piece(self.player_turn, Piece::King);
+        let check = is_square_threatened_by(self, self.player_turn.invert(), king).unwrap_or(true);
+
         let can_move = self.get_all_moves().len() != 0;
         match (check, can_move) {
             (false, true) => GameStatus::Normal,
@@ -196,6 +243,22 @@ impl GameState {
             }
         }
 
+        // Move both pieces when castling
+        if matches!(piece, Piece::King) {
+            let rook_bb = self.get_piece_mut(color, Piece::Rook);
+            match (from, to) {
+                (0x10, 0x40) => *rook_bb ^= 0x80 | 0x20, // White Kingside: h1 -> f1
+                (0x10, 0x04) => *rook_bb ^= 0x01 | 0x08, // White Queenside: a1 -> d1
+                (0x1000000000000000, 0x4000000000000000) => {
+                    *rook_bb ^= 0x8000000000000000 | 0x2000000000000000; // Black Kingside: h8 -> f8
+                }
+                (0x1000000000000000, 0x0400000000000000) => {
+                    *rook_bb ^= 0x0100000000000000 | 0x0800000000000000; // Black Queenside: a8 -> d8
+                }
+                _ => {}
+            }
+        }
+
         // Revoke castling rights
         match from {
             0x1 => self.castling_rights.revoke(CastlingRights::WHITE_QUEENSIDE),
@@ -204,6 +267,15 @@ impl GameState {
             0x100000000000000 => self.castling_rights.revoke(CastlingRights::BLACK_QUEENSIDE),
             0x8000000000000000 => self.castling_rights.revoke(CastlingRights::BLACK_KINGSIDE),
             0x1000000000000000 => self.castling_rights.revoke(CastlingRights::ANY_BLACK),
+            _ => {}
+        }
+
+        // Revoke castling rights if a rook is captured on its home square
+        match to {
+            0x1 => self.castling_rights.revoke(CastlingRights::WHITE_QUEENSIDE),
+            0x80 => self.castling_rights.revoke(CastlingRights::WHITE_KINGSIDE),
+            0x100000000000000 => self.castling_rights.revoke(CastlingRights::BLACK_QUEENSIDE),
+            0x8000000000000000 => self.castling_rights.revoke(CastlingRights::BLACK_KINGSIDE),
             _ => {}
         }
 
@@ -218,6 +290,7 @@ impl GameState {
         for square in 0..64 {
             let from_mask = 1u64 << square;
 
+            // PERF: This might be too slow?
             let Some((color, piece)) = self.get_piece_on(from_mask) else {
                 continue;
             };
@@ -248,7 +321,7 @@ impl GameState {
 
             let (moves, threats) = match (moves, threats) {
                 (Ok(moves), Ok(threats)) => (moves, threats),
-                _ => break,
+                _ => continue,
             };
 
             let en_passant_mask = match (piece, self.en_passant_square) {
@@ -256,7 +329,11 @@ impl GameState {
                 _ => 0,
             };
 
-            let possible_plays = moves | (threats & (enemy_pieces | en_passant_mask));
+            let mut possible_plays = moves | (threats & (enemy_pieces | en_passant_mask));
+
+            if matches!(piece, Piece::King) {
+                possible_plays |= self.get_castling_moves(color);
+            }
 
             for target_mask in set_bits(possible_plays) {
                 //NOTE: This is "copy-make" and not "make-unmake", maybe consider hybrid approach??
@@ -272,11 +349,10 @@ impl GameState {
                 move_text.push_str(&mask_to_square(target_mask).unwrap_or_default());
                 result.push(move_text);
             }
-            if self.halfmove_clock >= 100 {
-                result.push(String::from("draw"))
-            }
         }
-
+        if self.halfmove_clock >= 100 {
+            result.push(String::from("draw"))
+        }
         if result == vec![String::from("draw")] {
             // Checkmate takes precedence
             return vec![];

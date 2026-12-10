@@ -25,6 +25,7 @@
       rustToolchain = f.combine [
         f.stable.toolchain
         f.targets.aarch64-apple-darwin.stable.rust-std
+        f.targets.x86_64-pc-windows-msvc.stable.rust-std
       ];
     in
     {
