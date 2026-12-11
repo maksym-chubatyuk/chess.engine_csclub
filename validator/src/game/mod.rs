@@ -197,7 +197,7 @@ impl GameState {
         }
     }
 
-    fn apply_move_unchecked(&mut self, from: u64, to: u64) {
+    fn apply_move_unchecked(&mut self, from: u64, to: u64, promotion: Option<Piece>) {
         let Some((color, piece)) = self.get_piece_on(from) else {
             return;
         };
@@ -279,8 +279,14 @@ impl GameState {
             _ => {}
         }
 
-        *self.get_piece_mut(color, piece) &= !from;
-        *self.get_piece_mut(color, piece) |= to;
+        if let Some(promoted_piece) = promotion {
+            *self.get_piece_mut(color, Piece::Pawn) &= !from;
+            *self.get_piece_mut(color, promoted_piece) |= to;
+        } else {
+            *self.get_piece_mut(color, piece) &= !from;
+            *self.get_piece_mut(color, piece) |= to;
+        }
+
         self.player_turn = self.player_turn.invert();
     }
 
@@ -337,17 +343,49 @@ impl GameState {
 
             for target_mask in set_bits(possible_plays) {
                 //NOTE: This is "copy-make" and not "make-unmake", maybe consider hybrid approach??
-                let mut next_state = self.clone();
 
-                next_state.apply_move_unchecked(from_mask, target_mask);
+                let promotion_rank = match color {
+                    Color::White => 0xFF00_0000_0000_0000,
+                    Color::Black => 0x0000_0000_0000_00FF,
+                };
 
-                if !next_state.is_valid() {
-                    continue;
+                if matches!(piece, Piece::Pawn) && target_mask & promotion_rank != 0 {
+                    for promoted_piece in [Piece::Knight, Piece::Bishop, Piece::Rook, Piece::Queen]
+                    {
+                        let mut promoted_state = self.clone();
+                        promoted_state.apply_move_unchecked(
+                            from_mask,
+                            target_mask,
+                            Some(promoted_piece),
+                        );
+
+                        if promoted_state.is_valid() {
+                            let suffix = match promoted_piece {
+                                Piece::Knight => 'n',
+                                Piece::Bishop => 'b',
+                                Piece::Rook => 'r',
+                                Piece::Queen => 'q',
+                                _ => unreachable!(),
+                            };
+
+                            let mut move_text = mask_to_square(from_mask).unwrap_or_default();
+                            move_text.push_str(&mask_to_square(target_mask).unwrap_or_default());
+                            move_text.push(suffix);
+                            result.push(move_text);
+                        }
+                    }
+                } else {
+                    let mut next_state = self.clone();
+                    next_state.apply_move_unchecked(from_mask, target_mask, None);
+
+                    if !next_state.is_valid() {
+                        continue;
+                    }
+
+                    let mut move_text = mask_to_square(from_mask).unwrap_or_default();
+                    move_text.push_str(&mask_to_square(target_mask).unwrap_or_default());
+                    result.push(move_text);
                 }
-
-                let mut move_text = mask_to_square(from_mask).unwrap_or_default();
-                move_text.push_str(&mask_to_square(target_mask).unwrap_or_default());
-                result.push(move_text);
             }
         }
         if self.halfmove_clock >= 100 {
@@ -372,20 +410,33 @@ impl GameState {
 
     /// Attempt to make a from a UCI formatted move
     pub fn move_piece(&mut self, movement: String) -> Result<(), ForbiddenMoveError> {
-        if movement.len() != 4 {
+        if !movement.is_ascii() || !matches!(movement.len(), 4 | 5) {
             return Err(ForbiddenMoveError("Invalid format"));
         }
 
-        let (from_str, to_str) = movement.split_at(2);
+        let (from_str, rest) = movement.split_at(2);
+        let (to_str, promotion) = if rest.len() == 3 {
+            let (to_sq, piece_str) = rest.split_at(2);
+            let piece = match piece_str {
+                "b" => Piece::Bishop,
+                "n" => Piece::Knight,
+                "r" => Piece::Rook,
+                "q" => Piece::Queen,
+                _ => return Err(ForbiddenMoveError("invalid promotion piece")),
+            };
+            (to_sq, Some(piece))
+        } else {
+            (rest, None)
+        };
+
         let from = square_to_mask(from_str).ok_or(ForbiddenMoveError("invalid starting format"))?;
         let to = square_to_mask(to_str).ok_or(ForbiddenMoveError("invalid destination format"))?;
 
-        let moves = self.get_all_moves();
-        if !moves.contains(&format!("{from_str}{to_str}")) {
+        if !self.get_all_moves().contains(&movement) {
             return Err(ForbiddenMoveError("not a legal move"));
         }
 
-        self.apply_move_unchecked(from, to);
+        self.apply_move_unchecked(from, to, promotion);
         Ok(())
     }
 }

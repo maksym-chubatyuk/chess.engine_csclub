@@ -37,6 +37,7 @@
           python314Packages.pytest
           python314Packages.torch
           python314Packages.safetensors
+          python314Packages.pygame-ce
           pyright
           uv
 

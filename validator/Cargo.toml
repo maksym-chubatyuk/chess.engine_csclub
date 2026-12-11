@@ -1,11 +1,11 @@
 [package]
 name = "validator"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 
 [lib]
 name = "validator"
-crate-type = ["lib", "cdylib"]
+crate-type = ["cdylib"]
 
 [profile.release]
 strip = true
